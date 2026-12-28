@@ -452,6 +452,32 @@ def read_gpu_resident_mb(pid):
         return 0.0
     return (max_vram_kib + max_gtt_kib) / 1024.0  # KiB -> MiB
 
+
+_host_metrics_cache = {"t": 0.0, "data": None}
+
+def read_host_metrics(max_age: float = 1.5):
+    """Fetch RAM/GPU/model stats from the Windows host bridge (host_metrics.py).
+
+    The model may run on the Windows host (unified gateway) rather than in this
+    WSL distro; in that case /proc knows nothing about it. Returns a dict, or
+    None when the bridge is unreachable. Cached briefly because the Web UI polls.
+    """
+    import requests
+    now = time.time()
+    c = _host_metrics_cache
+    if (now - c["t"]) < max_age:
+        return c["data"]
+    data = None
+    try:
+        r = requests.get(orchestrator.HOST_METRICS_URL, timeout=4)
+        if r.status_code == 200:
+            data = r.json()
+    except Exception:
+        data = None
+    c["t"] = now
+    c["data"] = data
+    return data
+
 @app.get("/api/metrics")
 def get_metrics():
     try:
@@ -551,7 +577,7 @@ def get_metrics():
                 elif "mmproj" in cmdline.lower() or "lfm" in cmdline.lower() or "vision" in cmdline.lower():
                     vision_rss_mb += read_rss_total(pid)
                 elif ("llama-server" in cmdline or "llama-cli" in cmdline) and (
-                    "8081" in cmdline or "port 8081" in cmdline or "granite" in cmdline.lower()
+                    orchestrator.LLAMA_SERVER_PORT in cmdline or "granite" in cmdline.lower()
                 ):
                     granite_rss_mb += read_rss_total(pid)
                     granite_pid = pid
@@ -570,12 +596,20 @@ def get_metrics():
                         if os.path.exists(f"/proc/{pid}/cmdline"):
                             with open(f"/proc/{pid}/cmdline", "rb") as f:
                                 cmdline = f.read().replace(b'\x00', b' ').decode('utf-8', errors='ignore')
-                        if ("llama-server" in cmdline or "llama-cli" in cmdline) and ("8081" in cmdline or "port 8081" in cmdline):
+                        if ("llama-server" in cmdline or "llama-cli" in cmdline) and (orchestrator.LLAMA_SERVER_PORT in cmdline or "granite" in cmdline.lower()):
                             granite_rss_mb = read_rss_total(pid)
                             granite_pid = pid
                             break
                     except Exception:
                         pass
+
+        # --- HOST MODEL DETECTION (model served from Windows, not this distro) ---
+        # With the unified gateway the LLM lives on the Windows host, so no
+        # llama-server exists in /proc. Pull real numbers from the host bridge
+        # instead of reporting zeros.
+        host = read_host_metrics()
+        host_llama = (host or {}).get("llama", {}) or {}
+        model_is_remote = bool(host and granite_rss_mb == 0.0 and host_llama.get("model"))
 
         # Estimate in-process ColBERT memory
         is_colbert_loaded = False
@@ -598,7 +632,7 @@ def get_metrics():
         # Get prompt cache tokens from llama-server slots endpoint
         n_prompt_tokens_cache = 0
         try:
-            slots_res = requests.get("http://127.0.0.1:8081/slots", timeout=0.3)
+            slots_res = requests.get(f"{orchestrator.LLAMA_ROUTER_URL}/slots", timeout=0.3)
             if slots_res.status_code == 200:
                 for slot in slots_res.json():
                     n_prompt_tokens_cache += slot.get("n_prompt_tokens_cache", 0)
@@ -611,6 +645,8 @@ def get_metrics():
         default_model_name = "Granite 4.0 H-Tiny"
         m_dir = Path(__file__).resolve().parent.parent / "model"
         possible_paths = [
+            m_dir / "granite" / "granite-4.1-3b-Q4_K_M.gguf",
+            m_dir / "granite-4.1-3b-Q4_K_M.gguf",
             m_dir / "granite-4.0-h-tiny.i1-IQ4_XS.gguf",
             m_dir / "granite" / "granite-4.0-h-tiny.i1-IQ4_XS.gguf",
         ]
@@ -622,7 +658,7 @@ def get_metrics():
             disk_size_gb = round(os.path.getsize(model_path) / (1024.0 * 1024.0 * 1024.0), 2)
 
         try:
-            props_res = requests.get("http://127.0.0.1:8081/props", timeout=0.3)
+            props_res = requests.get(f"{orchestrator.LLAMA_ROUTER_URL}/props", timeout=0.3)
             if props_res.status_code == 200:
                 props_data = props_res.json()
                 live_path = props_data.get("model_path", "")
@@ -638,10 +674,34 @@ def get_metrics():
         except Exception:
             pass
 
-        granite_gpu_mb = read_gpu_resident_mb(granite_pid)
+        # Remote (host) model name / size take precedence when the router is remote.
+        if model_is_remote:
+            _hm = host_llama.get("model") or {}
+            if _hm.get("name"):
+                model_name = _hm["name"]
+            if _hm.get("disk_gb"):
+                disk_size_gb = _hm["disk_gb"]
+
+        if model_is_remote:
+            _hg = host.get("gpu", {}) or {}
+            granite_gpu_mb = float(_hg.get("shared_mb") or 0.0)
+            gpu_util_pct = _hg.get("util_pct")
+            gpu_name = _hg.get("name")
+        else:
+            granite_gpu_mb = read_gpu_resident_mb(granite_pid)
+            gpu_util_pct = None
+            gpu_name = None
 
         # In mmap mode, granite_rss_mb is the true physical RAM used by llama-server (mmap'd weights + KV cache)
-        if granite_rss_mb > 0.0:
+        if model_is_remote:
+            # Weights are resident in the host iGPU's shared memory (already
+            # reported via granite_gpu_mb); llama-server's own working set is the
+            # CPU-side engine. Leave weights at 0 so the UI shows granite_gpu_mb
+            # as "Active Model Memory" without double counting.
+            granite_weights_mb = 0.0
+            granite_rss_mb = float(host_llama.get("rss_mb") or 0.0)
+            llama_cpp_overhead_mb = float(host_llama.get("engine_rss_mb") or granite_rss_mb)
+        elif granite_rss_mb > 0.0:
             llama_cpp_overhead_mb = min(60.0, max(20.0, granite_rss_mb * 0.02))
             granite_weights_mb = max(0.0, granite_rss_mb - llama_cpp_overhead_mb - prompt_cache_mb)
         else:
@@ -649,9 +709,19 @@ def get_metrics():
             llama_cpp_overhead_mb = 0.0
 
         # Determine total / used / available RAM
-        # When cgroup is active: total_used = cgroup_used_mb (authoritative).
-        # OS baseline = whatever cgroup is using that we can't attribute to our known processes.
-        if cgroup_limit_mb is not None and cgroup_used_mb is not None:
+        #  * remote model  -> report the HOST's RAM (the model lives there)
+        #  * cgroup active -> total_used = cgroup_used_mb (authoritative)
+        #  * otherwise     -> sum our own components against WSL's total
+        if model_is_remote and host.get("ram"):
+            total_gb      = round(float(host["ram"].get("total_gb") or 0.0), 2)
+            used_gb       = round(float(host["ram"].get("used_gb") or 0.0), 2)
+            available_gb  = round(float(host["ram"].get("available_gb") or 0.0), 2)
+            total_used_mb = used_gb * 1024.0
+            known_mb = (granite_gpu_mb + llama_cpp_overhead_mb + prompt_cache_mb +
+                        colbert_rss_mb + kokoro_rss_mb + orchestrator_rss_mb + vision_rss_mb)
+            os_baseline_mb = max(0.0, total_used_mb - known_mb)
+            report_cgroup_active = False
+        elif cgroup_limit_mb is not None and cgroup_used_mb is not None:
             total_gb      = round(cgroup_limit_mb / 1024.0, 2)
             used_gb       = round(cgroup_used_mb / 1024.0, 2)
             available_gb  = round(max(0.0, total_gb - used_gb), 2)
@@ -660,12 +730,14 @@ def get_metrics():
             known_mb = (granite_weights_mb + llama_cpp_overhead_mb + prompt_cache_mb +
                         colbert_rss_mb + kokoro_rss_mb + orchestrator_rss_mb + vision_rss_mb)
             os_baseline_mb = max(0.0, cgroup_used_mb - known_mb)
+            report_cgroup_active = True
         else:
             total_used_mb = (granite_weights_mb + llama_cpp_overhead_mb + prompt_cache_mb + granite_gpu_mb + kokoro_rss_mb + colbert_rss_mb + orchestrator_rss_mb + vision_rss_mb)
             used_gb      = round(total_used_mb / 1024.0, 2)
             total_gb     = round(psutil.virtual_memory().total / 1024.0 / 1024.0 / 1024.0, 2)
             available_gb = round(max(0.0, total_gb - used_gb), 2)
             os_baseline_mb = 0.0
+            report_cgroup_active = False
 
 
         # Vision RAM reporting with exact MB / GB numbers
@@ -686,7 +758,10 @@ def get_metrics():
             "used_gb": round(used_gb, 2),
             "available_gb": round(available_gb, 2),
             "granite_rss_mb": round(granite_rss_mb, 2),
-            "cgroup_active": cgroup_limit_mb is not None,
+            "model_remote": model_is_remote,
+            "gpu_util_pct": gpu_util_pct,
+            "gpu_name": gpu_name,
+            "cgroup_active": report_cgroup_active,
             "cgroup_limit_gb": round(cgroup_limit_mb / 1024.0, 2) if cgroup_limit_mb else None,
             "breakdown": {
                 "os_baseline_mb": round(os_baseline_mb, 1),   # kernel + other processes merged
@@ -694,6 +769,9 @@ def get_metrics():
                 "model_disk_gb": disk_size_gb,
                 "model_weights_mb": round(granite_weights_mb, 1),
                 "granite_gpu_mb": round(granite_gpu_mb, 1),
+                "gpu_util_pct": gpu_util_pct,
+                "gpu_name": gpu_name,
+                "model_remote": model_is_remote,
                 "llama_cpp_overhead_mb": round(llama_cpp_overhead_mb, 1),
                 "prompt_cache_mb": round(prompt_cache_mb, 1),
                 "colbert_rss_mb": round(colbert_rss_mb, 1),
@@ -711,13 +789,19 @@ def get_metrics():
 @app.get("/v1/models")
 @app.get("/models")
 def get_models():
+    """Proxy available models from the unified LiteLLM gateway (:4000)."""
     try:
         import requests
-        response = requests.get("http://localhost:8081/v1/models", timeout=2)
+        response = requests.get(
+            f"{orchestrator.LLM_GATEWAY_URL}/v1/models",
+            headers={"Authorization": f"Bearer {orchestrator.LLM_GATEWAY_KEY}"},
+            timeout=5,
+        )
         if response.status_code == 200:
             return response.json()
-    except Exception:
-        pass
+        return {"object": "list", "data": [], "error": f"gateway HTTP {response.status_code}"}
+    except Exception as e:
+        return {"object": "list", "data": [], "error": str(e)}
 CURRENT_LOADED_MODEL_KEY = "granite"
 FORCED_MODEL_OVERRIDE = None  # None (Auto), "granite", or "qwen"
 
@@ -768,35 +852,69 @@ async def favicon():
 
 def is_port_8081_process_alive():
     try:
-        res = subprocess.run(["fuser", "8081/tcp"], capture_output=True, text=True)
+        res = subprocess.run(["fuser", f"{orchestrator.LLAMA_SERVER_PORT}/tcp"], capture_output=True, text=True)
         return bool(res.stdout.strip())
     except Exception:
         return False
+
+def _shared_gateway_ready() -> bool:
+    """True if the unified LiteLLM gateway (or the llama.cpp router) is reachable."""
+    import requests
+    checks = [
+        (f"{orchestrator.LLM_GATEWAY_URL}/health/liveliness",
+         {"Authorization": f"Bearer {orchestrator.LLM_GATEWAY_KEY}"}),
+        (f"{orchestrator.LLM_GATEWAY_URL}/v1/models",
+         {"Authorization": f"Bearer {orchestrator.LLM_GATEWAY_KEY}"}),
+        (f"{orchestrator.LLAMA_ROUTER_URL}/health", {}),
+    ]
+    for url, headers in checks:
+        try:
+            if requests.get(url, headers=headers, timeout=3.0).status_code == 200:
+                return True
+        except Exception:
+            continue
+    return False
+
 
 def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False):
     global CURRENT_LOADED_MODEL_KEY
     import requests
 
     with model_load_lock:
+        # ── Unified gateway mode (default) ─────────────────────────────────
+        # The model server is owned by the host (llama.cpp router + LiteLLM).
+        # We never spawn or kill anything here, so ports never clash and the
+        # already-loaded model is reused as-is.
+        if not orchestrator.PERSONA_MANAGE_LLAMA:
+            if _shared_gateway_ready():
+                CURRENT_LOADED_MODEL_KEY = "granite"
+                return
+            print("[Server Warning] Shared model gateway is not reachable. Start "
+                  "run_router.bat + run_litellm.bat on the host. Not spawning a "
+                  "local llama-server (PERSONA_MANAGE_LLAMA=0).")
+            return
+
         if not force_restart and CURRENT_LOADED_MODEL_KEY == "granite":
             try:
-                r = requests.get("http://127.0.0.1:8081/health", timeout=5.0)
+                r = requests.get(f"http://127.0.0.1:{orchestrator.LLAMA_SERVER_PORT}/health", timeout=5.0)
                 if r.status_code == 200 and r.json().get("status") == "ok":
                     return
             except Exception:
                 if is_port_8081_process_alive():
-                    print("[Server Info] Granite 4.0 H Tiny model recorded as loaded, port 8081 process is alive but busy. Skipping restart...")
+                    print(f"[Server Info] Granite model recorded as loaded, port {orchestrator.LLAMA_SERVER_PORT} process is alive but busy. Skipping restart...")
                     return
-                print("[Server Warning] Granite 4.0 H Tiny model recorded as loaded, but port 8081 is not responding. Forcing restart...")
+                print(f"[Server Warning] Granite model recorded as loaded, but port {orchestrator.LLAMA_SERVER_PORT} is not responding. Forcing restart...")
 
-        print("[Server] 🔄 Launching resident Granite 4.0 H Tiny Q4_K_S model (llama-server, -ngl 25)...")
-        subprocess.run(["fuser", "-k", "8081/tcp"], capture_output=True)
+        print("[Server] 🔄 Launching resident Granite model (llama-server, -ngl 25)...")
+        subprocess.run(["fuser", "-k", f"{orchestrator.LLAMA_SERVER_PORT}/tcp"], capture_output=True)
         time.sleep(1)
 
         LLAMA_SERVER_BIN = str(Path(__file__).resolve().parent.parent / "software" / "llama.cpp" / "build" / "bin" / "llama-server")
 
         m_dir = Path(__file__).resolve().parent.parent / "model"
         possible_paths = [
+            m_dir / "granite" / "granite-4.1-3b-Q4_K_M.gguf",
+            m_dir / "granite-4.1-3b-Q4_K_M.gguf",
             m_dir / "granite-4.0-h-tiny.i1-IQ4_XS.gguf",
             m_dir / "granite" / "granite-4.0-h-tiny.i1-IQ4_XS.gguf",
         ]
@@ -872,7 +990,7 @@ def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False
             LLAMA_SERVER_BIN,
             "-m", model_path,
             "-c", llama_ctx, "-b", llama_batch, "-ub", llama_ubatch, "-t", llama_threads,
-            "--port", "8081", "--threads-http", llama_http_threads, "--parallel", "1", "--cache-ram", llama_cache_ram,
+            "--port", orchestrator.LLAMA_SERVER_PORT, "--threads-http", llama_http_threads, "--parallel", "1", "--cache-ram", llama_cache_ram,
             "-ctk", llama_ctk, "-ctv", llama_ctv,
             "--load-mode", load_mode, "-ngl", ngl_flag, "--jinja",
             "--alias", alias_name,
@@ -890,7 +1008,7 @@ def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False
         loaded_online = False
         for _ in range(60):
             try:
-                r = requests.get("http://127.0.0.1:8081/health", timeout=1.0)
+                r = requests.get(f"http://127.0.0.1:{orchestrator.LLAMA_SERVER_PORT}/health", timeout=1.0)
                 if r.status_code == 200 and r.json().get("status") == "ok":
                     loaded_online = True
                     break
@@ -909,7 +1027,7 @@ def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False
 
 @app.on_event("startup")
 async def startup_event():
-    print("[Server Startup] 🚀 Automatically loading Granite 4.0 H Tiny IQ4_XS into memory...")
+    print(f"[Server Startup] Verifying shared model gateway (LiteLLM {orchestrator.LLM_GATEWAY_URL} / router {orchestrator.LLAMA_ROUTER_URL})...")
     try:
         ensure_model_loaded("granite", force_restart=False)
     except Exception as e:
@@ -1101,7 +1219,7 @@ async def chat_completions(request: Request):
         else:
             print("[Server] No tools parameter found in the request body.")
 
-    # Call llama.cpp directly on port 8081 with intent & difficulty-based dynamic model target or user override
+    # Dispatch via the unified gateway (LiteLLM :4000) with intent & difficulty-based dynamic model target or user override
     try:
         target_key = "granite"
         model_name = "granite-4.0-h-tiny"
@@ -1145,33 +1263,45 @@ async def chat_completions(request: Request):
             "stop": stop_sequences
         }
 
-        for penalty in ["frequency_penalty", "presence_penalty", "repeat_penalty"]:
+        extra_body = {}
+        for penalty in ["frequency_penalty", "presence_penalty"]:
             if penalty in body:
                 call_args[penalty] = body[penalty]
-        
+        # llama.cpp-only parameters must travel via extra_body so LiteLLM
+        # forwards them verbatim instead of silently dropping them.
+        for llama_param in ["repeat_penalty", "top_k", "min_p", "typ_p", "seed", "cache_prompt"]:
+            if llama_param in body:
+                extra_body[llama_param] = body[llama_param]
+
         if "tools" in body:
             call_args["tools"] = body["tools"]
-            
+
         if intent == "CODE" and "tools" in body:
             print("[Server] Intent is CODE. Setting tool_choice to 'required' to guarantee tool utilization.")
             call_args["tool_choice"] = "required"
         if "grammar" in body:
-            call_args["grammar"] = body["grammar"]
+            extra_body["grammar"] = body["grammar"]
         elif body.get("use_grammar") or body.get("enforce_grammar"):
-            call_args["grammar"] = STEP1_GBNF_GRAMMAR
+            extra_body["grammar"] = STEP1_GBNF_GRAMMAR
         elif "response_format" in body:
             call_args["response_format"] = body["response_format"]
+
+        if extra_body:
+            call_args["extra_body"] = extra_body
 
         try:
             llm_response = orchestrator.client.chat.completions.create(**call_args)
         except Exception as first_err:
-            print(f"[Server Auto-Recovery ⚠️] Model completion failed ({first_err}). Auto-restarting model server on 8081 for '{target_key}'...")
+            backend_desc = (f"local llama-server:{orchestrator.LLAMA_SERVER_PORT}"
+                            if orchestrator.PERSONA_MANAGE_LLAMA
+                            else f"LiteLLM gateway {orchestrator.LLM_GATEWAY_URL}")
+            print(f"[Server Auto-Recovery ⚠️] Model completion failed ({first_err}). Re-checking {backend_desc} for '{target_key}'...")
             try:
                 ensure_model_loaded(target_key, force_restart=True)
                 llm_response = orchestrator.client.chat.completions.create(**call_args)
-                print(f"[Server Auto-Recovery ✓] Model server successfully recovered and completed request!")
+                print(f"[Server Auto-Recovery ✓] Model backend recovered and completed request!")
             except Exception as retry_err:
-                print(f"[Server Fatal Error] Model server recovery failed: {retry_err}")
+                print(f"[Server Fatal Error] Model backend recovery failed: {retry_err}")
                 try:
                     fail_dump_path = os.path.join(WORKSPACE_DIR, "scratch", "last_failed_request.json")
                     with open(fail_dump_path, "w", encoding="utf-8") as df:
@@ -1181,7 +1311,7 @@ async def chat_completions(request: Request):
                     pass
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Model server (port 8081) was unavailable ({retry_err}). An automatic server restart was attempted. Please resend your message."
+                    detail=f"Model backend ({backend_desc}) was unavailable ({retry_err}). Please confirm run_router.bat + run_litellm.bat are running on the host."
                 )
     except HTTPException:
         raise
@@ -1383,6 +1513,25 @@ async def audio_transcriptions(
         if not content:
             raise HTTPException(status_code=400, detail="No audio data received")
 
+        # ── Unified gateway mode: forward to LiteLLM -> Parakeet (host ASR) ──
+        if os.getenv("STT_BACKEND", "gateway").lower() == "gateway":
+            try:
+                import requests as _rq
+                resp = _rq.post(
+                    f"{orchestrator.LLM_GATEWAY_URL}/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {orchestrator.LLM_GATEWAY_KEY}"},
+                    data={"model": os.getenv("STT_GATEWAY_MODEL", "parakeet")},
+                    files={"file": (filename, content)},
+                    timeout=60,
+                )
+                if resp.status_code == 200:
+                    text = resp.json().get("text", "")
+                    print(f"[STT Gateway] Transcribed via LiteLLM -> {text!r}")
+                    return JSONResponse({"text": text})
+                print(f"[STT Gateway] LiteLLM returned HTTP {resp.status_code}: {resp.text[:200]}")
+            except Exception as e:
+                print(f"[STT Gateway] Forwarding failed: {e}. Falling back to local parakeet-cli.")
+
         # Choose model: prefer tdt-0.6b-v2-q5_k, fallback to SBPN model
         asr_model = PARAKEET_MODEL
         if not os.path.exists(asr_model):
@@ -1431,4 +1580,6 @@ async def audio_transcriptions(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8085)
+    _host = os.getenv("ORCHESTRATOR_HOST", "0.0.0.0")
+    _port = int(os.getenv("ORCHESTRATOR_PORT", "8085"))
+    uvicorn.run(app, host=_host, port=_port)

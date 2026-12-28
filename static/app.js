@@ -86,6 +86,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const chevronIcon = document.getElementById("chevron-icon");
     const breakdownOs = document.getElementById("breakdown-os");
     const breakdownGpu = document.getElementById("breakdown-gpu");
+    const breakdownGpuUtil = document.getElementById("breakdown-gpu-util");
     const breakdownModelName = document.getElementById("breakdown-model-name");
     const breakdownEngine = document.getElementById("breakdown-engine");
     const breakdownCache = document.getElementById("breakdown-cache");
@@ -201,6 +202,14 @@ document.addEventListener("DOMContentLoaded", () => {
                         }
                     }
                     if (breakdownEngine) breakdownEngine.textContent = `${Number(b.llama_cpp_overhead_mb || 0).toFixed(1)} MB`;
+                    if (breakdownGpuUtil) {
+                        const u = b.gpu_util_pct;
+                        if (u === null || u === undefined) {
+                            breakdownGpuUtil.textContent = "\u2014";
+                        } else {
+                            breakdownGpuUtil.textContent = `${Number(u).toFixed(1)}%` + (b.gpu_name ? ` \u00b7 ${b.gpu_name}` : "");
+                        }
+                    }
                     if (breakdownCache) breakdownCache.textContent = `${Number(b.prompt_cache_mb || 0).toFixed(1)} MB`;
                     if (breakdownVision) {
                         const vStatus = b.vision_status || "0 MB (Idle)";
