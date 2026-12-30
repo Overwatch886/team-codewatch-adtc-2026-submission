@@ -876,8 +876,10 @@ def _shared_gateway_ready() -> bool:
     return False
 
 
+_owned_llama = None
+
 def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False):
-    global CURRENT_LOADED_MODEL_KEY
+    global CURRENT_LOADED_MODEL_KEY, _owned_llama
     import requests
 
     with model_load_lock:
@@ -906,7 +908,15 @@ def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False
                 print(f"[Server Warning] Granite model recorded as loaded, but port {orchestrator.LLAMA_SERVER_PORT} is not responding. Forcing restart...")
 
         print("[Server] 🔄 Launching resident Granite model (llama-server, -ngl 25)...")
-        subprocess.run(["fuser", "-k", f"{orchestrator.LLAMA_SERVER_PORT}/tcp"], capture_output=True)
+        if _owned_llama is not None and _owned_llama.poll() is None:
+            _owned_llama.terminate()
+            try:
+                _owned_llama.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _owned_llama.kill()
+                _owned_llama.wait()
+        if is_port_8081_process_alive():
+            raise RuntimeError('Model port occupied by another service; refusing to replace it.')
         time.sleep(1)
 
         LLAMA_SERVER_BIN = str(Path(__file__).resolve().parent.parent / "software" / "llama.cpp" / "build" / "bin" / "llama-server")
@@ -1003,7 +1013,7 @@ def ensure_model_loaded(target_key: str = "granite", force_restart: bool = False
         logs_dir.mkdir(exist_ok=True)
         llama_log_path = os.path.join(logs_dir, "llama_server.log")
         log_f = open(llama_log_path, "a")
-        subprocess.Popen(cmd, env=env, stdout=log_f, stderr=log_f)
+        _owned_llama = subprocess.Popen(cmd, env=env, stdout=log_f, stderr=log_f)
 
         loaded_online = False
         for _ in range(60):

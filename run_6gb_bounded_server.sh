@@ -96,56 +96,20 @@ finally:
 PY
 }
 
-# Preflight: never die with a bare "address already in use". A previous run
-# that was killed uncleanly leaves the port held; reclaim it automatically if
-# it is (and only if it is) a stale orchestrator_server.py. If something else
-# holds the port (e.g. a leftover Windows portproxy), pick the next free port.
+# Busy ports are not proof of ownership. Leave their listeners alone.
 if ! port_is_free "$ORCHESTRATOR_PORT"; then
-    echo "[Preflight] Port ${ORCHESTRATOR_PORT} is in use — inspecting holder(s)..."
-    _killed=0
-    for _pid in $(fuser "${ORCHESTRATOR_PORT}/tcp" 2>/dev/null || true); do
-        _cmd="$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null || true)"
-        case "$_cmd" in
-            *orchestrator_server.py*)
-                echo "[Preflight]   PID ${_pid} is a stale orchestrator — terminating."
-                kill "$_pid" 2>/dev/null || true; _killed=1 ;;
-            *)
-                echo "[Preflight]   PID ${_pid} holds the port but is NOT the orchestrator:"
-                echo "                ${_cmd:0:100}" ;;
-        esac
+    first=$ORCHESTRATOR_PORT
+    for candidate in $(seq $((first + 1)) $((first + 10))); do
+        if port_is_free "$candidate"; then
+            export ORCHESTRATOR_PORT="$candidate"
+            break
+        fi
     done
-    if [ "$_killed" = "1" ]; then
-        sleep 1
-        _left="$(fuser "${ORCHESTRATOR_PORT}/tcp" 2>/dev/null || true)"
-        if [ -n "$_left" ]; then
-            kill -9 $_left 2>/dev/null || true
-            sleep 1
-        fi
-    fi
-    if port_is_free "$ORCHESTRATOR_PORT"; then
-        echo "[Preflight] ✓ Reclaimed port ${ORCHESTRATOR_PORT}."
-    else
-        echo "[Preflight] ✗ Port ${ORCHESTRATOR_PORT} is still held by another process or a"
-        echo "            stale Windows WSL portproxy rule (check: netsh interface portproxy show all)."
-        _start_port="$ORCHESTRATOR_PORT"
-        for _candidate in $(seq $((_start_port + 1)) $((_start_port + 10))); do
-            if port_is_free "$_candidate"; then
-                ORCHESTRATOR_PORT="$_candidate"
-                export ORCHESTRATOR_PORT
-                echo "[Preflight] ✓ Switching to free port ${ORCHESTRATOR_PORT} (was ${_start_port})."
-                break
-            fi
-        done
-        if ! port_is_free "$ORCHESTRATOR_PORT"; then
-            echo "[Preflight] ✗ No free port found in range ${_start_port}-$((_start_port + 10))."
-            echo "            Clear the stale relay in an elevated PowerShell:"
-            echo "              netsh interface portproxy delete v4tov4 listenaddress=0.0.0.0 listenport=${_start_port}"
-            echo "            Or choose another port explicitly:  ORCHESTRATOR_PORT=8095 ./start.sh"
-            exit 1
-        fi
+    if [ "$first" = "$ORCHESTRATOR_PORT" ]; then
+        echo "No free port from $first to $((first + 10))." >&2
+        exit 1
     fi
 fi
-
 echo "${ORCHESTRATOR_PORT}" > "$PORT_FILE"
 echo "[Preflight] Using port ${ORCHESTRATOR_PORT} (recorded in ${PORT_FILE})."
 
@@ -158,12 +122,4 @@ echo "  LLAMA_CACHE_RAM  = ${LLAMA_CACHE_RAM} MB"
 echo "  COLBERT_THREADS  = ${COLBERT_THREADS}"
 echo "========================================================"
 
-if command -v systemd-run &> /dev/null; then
-    echo "[Memory Enforcement] Using Linux systemd-run MemoryMax=6G MemoryHigh=5.5G..."
-    exec systemd-run --scope --user -p MemoryMax=6G -p MemoryHigh=5.5G \
-        env ORCHESTRATOR_PORT="$ORCHESTRATOR_PORT" \
-        "$VENV_DIR/bin/python3" scripts/orchestrator_server.py
-else
-    echo "[Memory Enforcement] Using environment bounds only..."
-    exec env ORCHESTRATOR_PORT="$ORCHESTRATOR_PORT" python3 scripts/orchestrator_server.py
-fi
+exec "$PYTHON_BIN" scripts/orchestrator_server.py
