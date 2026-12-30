@@ -20,7 +20,7 @@ KOKORO_MODEL = f"{WORKSPACE_DIR}/model/kokoro/kokoro-v1.0.onnx"
 KOKORO_VOICES = f"{WORKSPACE_DIR}/model/kokoro/voices-v1.0.bin"
 ORCHESTRATOR_URL = os.getenv(
     "ORCHESTRATOR_URL",
-    f"http://localhost:{os.getenv('ORCHESTRATOR_PORT', '8085')}/v1/chat/completions",
+    f"http://localhost:{os.getenv('ORCHESTRATOR_PORT', '8095')}/v1/chat/completions",
 )
 AUDIO_RECORD_FILE = "/tmp/voice_session_user.wav"
 

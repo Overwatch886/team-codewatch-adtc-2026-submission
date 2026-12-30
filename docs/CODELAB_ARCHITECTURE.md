@@ -150,7 +150,7 @@ RAM allocation under the 6 GB systemd cgroup ceiling (`MemoryMax=6G`):
 ## Service Architecture and Endpoints
 
 - **Backend Model Server**: `http://127.0.0.1:8081` (`llama-server` -- the llama.cpp inference server)
-- **Orchestrator and Web UI**: `http://localhost:8085` (FastAPI orchestrator serving the web dashboard)
+- **Orchestrator and Web UI**: `http://localhost:8095` (FastAPI orchestrator serving the web dashboard)
 
 ### API Endpoints
 
@@ -179,7 +179,7 @@ If the `llama-server` process on port 8081 crashes or becomes unresponsive, the 
 
 ## Web Dashboard
 
-The web dashboard at `http://localhost:8085` provides a full-featured interface:
+The web dashboard at `http://localhost:8095` provides a full-featured interface:
 
 ### Sidebar
 - **Settings Panel**: Session mode selector (Socratic Study vs Fast Ship), temperature control (default 0.2), max tokens (default 280), text-to-speech toggle.

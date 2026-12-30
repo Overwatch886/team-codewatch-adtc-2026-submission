@@ -19,7 +19,7 @@ RAG, vision and voice tools).
                                              │
                               ┌─────────────────────────────────────────┐
                               │        WSL UBUNTU (Code Persona)        │
-                              │  :8085  Persona FastAPI + Web UI        │
+                              │  :8095  Persona FastAPI + Web UI        │
                               └─────────────────────────────────────────┘
 ```
 
@@ -32,7 +32,7 @@ RAG, vision and voice tools).
 | 8082  | audio_proxy                 | Windows  | OpenAI `/v1/audio/*` → Parakeet bridge   |
 | 8083  | host_metrics.py             | Windows  | RAM / GPU / model stats for the UI       |
 | 4000  | **LiteLLM gateway**         | Windows  | **The one address clients should use**   |
-| 8085  | Persona FastAPI + Web UI    | WSL      | Code Persona (`ORCHESTRATOR_PORT`)       |
+| 8095  | Persona FastAPI + Web UI    | WSL      | Code Persona (`ORCHESTRATOR_PORT`)       |
 
 ## 2. Startup (order matters)
 
@@ -55,7 +55,8 @@ cd ~/team-codewatch-adtc-2026-submission
 # or run it directly:
 ./run_6gb_bounded_server.sh
 ```
-Then open **http://localhost:8085**.
+Then open **http://localhost:8095** (the launcher records the active port in
+`logs/orchestrator.port` and switches to the next free port if 8095 is busy).
 
 `run_6gb_bounded_server.sh` exports the gateway wiring for you
 (`LLM_GATEWAY_URL=http://127.0.0.1:4000`, `STT_BACKEND=gateway`,
@@ -66,7 +67,7 @@ Then open **http://localhost:8085**.
 curl http://127.0.0.1:4000/health/liveliness          # LiteLLM: "I'm alive!"
 curl http://127.0.0.1:8090/v1/models                   # router + model states
 curl http://127.0.0.1:8083/health                       # metrics bridge
-curl http://127.0.0.1:8085/api/metrics                  # persona metrics
+curl http://127.0.0.1:8095/api/metrics                  # persona metrics
 ```
 
 > **Important:** do **not** run `C:\developer\scripts\run_granite.bat` while the
@@ -132,7 +133,7 @@ curl $BASE/v1/audio/transcriptions -H "Authorization: Bearer $KEY" \
 > The router **unloads the model when idle** and reloads on the next request
 > (~5 s). Seeing the model as `"unloaded"` is normal and not an error.
 
-## 4. Persona / Web UI API (`:8085`)
+## 4. Persona / Web UI API (`:8095`)
 
 | Method & path                 | What it does                                            |
 |-------------------------------|---------------------------------------------------------|
@@ -149,13 +150,13 @@ curl $BASE/v1/audio/transcriptions -H "Authorization: Bearer $KEY" \
 
 ```bash
 # Persona chat
-curl http://localhost:8085/v1/chat/completions -H "Content-Type: application/json" \
+curl http://localhost:8095/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model":"granite-4.0-h-tiny","messages":[{"role":"user","content":"hi"}]}'
 
 # Switch study mode + read metrics
-curl -X POST http://localhost:8085/set_session_mode \
+curl -X POST http://localhost:8095/set_session_mode \
   -H "Content-Type: application/json" -d '{"mode":"fast_ship"}'
-curl http://localhost:8085/api/metrics
+curl http://localhost:8095/api/metrics
 ```
 
 ## 5. Metrics (`:8083` bridge + `/api/metrics`)
@@ -210,7 +211,7 @@ Router presets (`presets.ini`, global): `ngl=99`, `load-mode=mmap+mlock`,
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `[Errno 98] ... ('0.0.0.0', 8085): address already in use` | A previous persona run (or a stale WSL port relay) still holds 8085 | The launcher now kills a stale `orchestrator_server.py` automatically and refuses to start otherwise. To use another port: `ORCHESTRATOR_PORT=8095 ./start.sh`. A **Windows reboot** or `wsl --shutdown` clears a stuck relay. |
+| Port busy / `[Errno 98] ... address already in use` | A previous persona run, another app, or a stale Windows WSL portproxy rule holds the port | The launcher probe-tests the port (catching Windows-side holders even under WSL mirrored networking), kills a stale `orchestrator_server.py`, and otherwise auto-picks the next free port in `logs/orchestrator.port`. To clear a stale relay: check `netsh interface portproxy show all`, then in an elevated PowerShell run `netsh interface portproxy delete v4tov4 listenaddress=0.0.0.0 listenport=8085`. A **Windows reboot** or `wsl --shutdown` also clears it. |
 | WSL can't reach `:4000` / `:8083` (timeouts) | WSL is in NAT mode; it can't see Windows services | Apply `.wslconfig` (`networkingMode=mirrored`) then **reboot** or `wsl --shutdown`. Verify: from WSL `curl http://127.0.0.1:4000/health/liveliness`. |
 | LiteLLM crashes on startup with `UnicodeEncodeError: 'charmap'` | cp1252 console | Already fixed in `run_litellm.bat` (`PYTHONUTF8=1`). |
 | GPU memory shows 0 / per-process zeros | AMD APU has no per-process VRAM counters | Use adapter-level `GPU Adapter Memory` (the bridge already does). |

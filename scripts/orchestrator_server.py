@@ -1581,5 +1581,5 @@ async def audio_transcriptions(
 if __name__ == "__main__":
     import uvicorn
     _host = os.getenv("ORCHESTRATOR_HOST", "0.0.0.0")
-    _port = int(os.getenv("ORCHESTRATOR_PORT", "8085"))
+    _port = int(os.getenv("ORCHESTRATOR_PORT", "8095"))
     uvicorn.run(app, host=_host, port=_port)

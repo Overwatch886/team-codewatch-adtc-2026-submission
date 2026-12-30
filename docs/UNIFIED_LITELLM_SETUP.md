@@ -10,7 +10,7 @@ gateway running on the Windows host.
   WSL (Ubuntu-22.04)     │   :8090  llama.cpp router   (granite-4.0 GGUF, owns model loading)  │
   ┌──────────────────┐   │   :8081  parakeet-server    (ASR)                                    │
   │ orchestrator/Web │   │   :8082  audio_proxy        (ASR bridge)                             │
-  │ UI  :8085        │──▶│   :4000  LiteLLM gateway    ◀── single entry point                   │
+  │ UI  :8095        │──▶│   :4000  LiteLLM gateway    ◀── single entry point                   │
   └──────────────────┘   │            ├── granite-4.0-h-tiny → router:8090                      │
    via mirrored          │            ├── parakeet           → audio_proxy:8082                  │
    localhost             │            └── cloud fallbacks    → groq / gemini                    │
@@ -31,7 +31,7 @@ forces a reload of an already-loaded model.
 | 8080 | llama.cpp router | Loads/serves local GGUF LLMs (granite-4.0, …)      |
 | 8081 | parakeet-server  | Speech-to-text (ASR)                               |
 | 8082 | audio_proxy      | OpenAI-compatible ASR bridge (`/v1/audio/...`)     |
-| 8085 | Persona (WSL)    | FastAPI orchestrator + Web UI                      |
+| 8095 | Persona (WSL)    | FastAPI orchestrator + Web UI                      |
 
 ---
 

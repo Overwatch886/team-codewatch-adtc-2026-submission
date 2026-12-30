@@ -41,7 +41,7 @@ LLAMA_ROUTER_URL = os.getenv("LLAMA_ROUTER_URL", "http://127.0.0.1:8090").rstrip
 # to report RAM/GPU when the model runs on the host instead of inside WSL.
 HOST_METRICS_URL = os.getenv("HOST_METRICS_URL", "http://127.0.0.1:8083/api/host_metrics")
 # Orchestrator bind address (Web UI + /v1 API).
-ORCHESTRATOR_PORT = int(os.getenv("ORCHESTRATOR_PORT", "8085"))
+ORCHESTRATOR_PORT = int(os.getenv("ORCHESTRATOR_PORT", "8095"))
 # If 1, restore the legacy behaviour of spawning a private llama-server.
 # Default 0 = use the shared, already-loaded model behind the gateway.
 PERSONA_MANAGE_LLAMA = os.getenv("PERSONA_MANAGE_LLAMA", "0") == "1"
