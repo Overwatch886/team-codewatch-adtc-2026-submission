@@ -15,12 +15,37 @@ import acolbert
 import requests
 from openai import OpenAI
 
-ROUTER_URL = "http://127.0.0.1:5000/analyze"
-RAG_URL = "http://127.0.0.1:8000/search"
+ROUTER_URL = os.getenv("ROUTER_URL", "http://127.0.0.1:5000/analyze")
+RAG_URL = os.getenv("RAG_URL", "http://127.0.0.1:8000/search")
 RAG_TOP_K = 4
-DEFAULT_MENTOR_MODEL = "granite-4.0-h-tiny"
-EXPERT_CODE_MODEL = "granite-4.0-h-tiny"
+DEFAULT_MENTOR_MODEL = os.getenv("DEFAULT_MENTOR_MODEL", "granite-4.0-h-tiny")
+EXPERT_CODE_MODEL = os.getenv("EXPERT_CODE_MODEL", "granite-4.0-h-tiny")
 CHAT_MODEL = os.getenv("LITELLM_CHAT_MODEL", DEFAULT_MENTOR_MODEL)
+
+# ── Unified model gateway (LiteLLM proxy) ───────────────────────────────
+# Every model (local llama.cpp router on :8090, Parakeet ASR, cloud fallbacks)
+# is reached through ONE LiteLLM endpoint, so the Code Persona never has to
+# spawn/kill its own llama-server or fight over ports.
+#   LLM_GATEWAY_URL  e.g. http://127.0.0.1:4000   (LiteLLM, no /v1 suffix)
+#   LLM_GATEWAY_KEY  LiteLLM master/virtual key (matches LITELLM_MASTER_KEY)
+LLM_GATEWAY_URL = os.getenv("LLM_GATEWAY_URL", "http://127.0.0.1:4000").rstrip("/")
+LLM_GATEWAY_KEY = (
+    os.getenv("LLM_GATEWAY_KEY")
+    or os.getenv("LITELLM_MASTER_KEY")
+    or "not-needed"
+)
+# Direct llama.cpp router — used ONLY for metrics (/slots, /props). It owns
+# model loading; the Persona never launches it.
+LLAMA_ROUTER_URL = os.getenv("LLAMA_ROUTER_URL", "http://127.0.0.1:8090").rstrip("/")
+# Windows-side metrics bridge (see C:\developer\scripts\host_metrics.py). Used
+# to report RAM/GPU when the model runs on the host instead of inside WSL.
+HOST_METRICS_URL = os.getenv("HOST_METRICS_URL", "http://127.0.0.1:8083/api/host_metrics")
+# Orchestrator bind address (Web UI + /v1 API).
+ORCHESTRATOR_PORT = int(os.getenv("ORCHESTRATOR_PORT", "8095"))
+# If 1, restore the legacy behaviour of spawning a private llama-server.
+# Default 0 = use the shared, already-loaded model behind the gateway.
+PERSONA_MANAGE_LLAMA = os.getenv("PERSONA_MANAGE_LLAMA", "0") == "1"
+LLAMA_SERVER_PORT = os.getenv("LLAMA_SERVER_PORT", "8081")
 IMAGE_EXTENSION_PATTERN = re.compile(r"\.(png|jpe?g|webp|bmp|gif|tiff?)\b", re.IGNORECASE)
 IMAGE_WORD_PATTERN = re.compile(r"\b(image|photo|picture|screenshot|diagram)\b", re.IGNORECASE)
 
@@ -44,11 +69,14 @@ VISION_N_PREDICT = int(os.getenv("VISION_N_PREDICT", "256"))
 VISION_DESC_MAX_CHARS = int(os.getenv("VISION_DESC_MAX_CHARS", "1500"))
 VISION_TIMEOUT_SECONDS = int(os.getenv("VISION_TIMEOUT_SECONDS", "120"))
 
-# Connect directly to llama.cpp (bypass LiteLLM — it adds overhead and is missing deps)
-client = OpenAI(
-    api_key="not-needed",
-    base_url="http://127.0.0.1:8081/v1"
-)
+# Single gateway: LiteLLM fronts the local llama.cpp router (:8090), Parakeet
+# ASR (:8082) and cloud fallbacks. By default we never talk to llama.cpp
+# directly and never start our own model server; legacy mode (PERSONA_MANAGE_LLAMA=1)
+# still allows spawning a private llama-server on LLAMA_SERVER_PORT.
+if PERSONA_MANAGE_LLAMA:
+    client = OpenAI(api_key="not-needed", base_url=f"http://127.0.0.1:{LLAMA_SERVER_PORT}/v1")
+else:
+    client = OpenAI(api_key=LLM_GATEWAY_KEY, base_url=f"{LLM_GATEWAY_URL}/v1")
 
 # Pre-encode intent descriptions using ColBERT
 INTENT_DESCRIPTIONS = {
@@ -558,7 +586,7 @@ task-body ::= [^\n]{1,100}
 def ask_pipeline(query: str, image_paths: List[str] = None, enforce_grammar: bool = False):
     """
     Standard orchestrator CLI pipeline for testing intent classification, context building,
-    and completion dispatch directly against llama.cpp on port 8081.
+    and completion dispatch against the unified LiteLLM gateway (:4000).
     """
     if image_paths is None:
         image_paths = []

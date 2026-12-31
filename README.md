@@ -93,7 +93,7 @@ After installation finishes successfully, start the orchestrator server using th
 
 
 ### 5. Open Web Dashboard
-Navigate to `http://localhost:8085` in your browser. 
+Navigate to `http://localhost:8095` in your browser. 
 
 ---
 
@@ -114,7 +114,7 @@ Beyond just being a coding tutor and assistant in our own setup dashboard, Code 
 It can also be connected to tools like Open Interpreter for access to execute commands in your own terminal.
 
 It features two OpenAI compatible endpoints:
-1. At `http://localhost:8085` which holds our whole model architecture making it a multimodal setup able to accept text, image and document uploads and even audio requests in the form of speech to text and even text to speech. Depending on the model style preset in the web dashboard, the model behaviour on the endpoint can be configured to be either a Socratic coding tutor or a direct coding assistant. But what if I am not after coding tasks at all?
+1. At `http://localhost:8095` which holds our whole model architecture making it a multimodal setup able to accept text, image and document uploads and even audio requests in the form of speech to text and even text to speech. Depending on the model style preset in the web dashboard, the model behaviour on the endpoint can be configured to be either a Socratic coding tutor or a direct coding assistant. But what if I am not after coding tasks at all?
 
 2. The endpoint at `http://127.0.0.1:8081`, also OpenAI compatible, enables you to set up the primary model with your own system prompt for other tasks outside coding. This endpoint primarily supports text input and might require bolting on other tools to support other media.
 
